@@ -11,8 +11,8 @@
 
 ## 直接下载使用（不懂代码也能用）
 
-不用编译、不用装环境，**去 [Releases](https://github.com/DanielFangzhou/jingdu-reader/releases) 页面**下载最新的
-`Jingdu-Reader-x.y.z-win-x64.zip`（约 100 MB），解压后双击里面的 `静读.exe` 即可运行。
+不用编译、不用装环境。打开 **[Releases 下载页](https://github.com/DanielFangzhou/jingdu-reader/releases/latest)**，
+下载最新的 `Jingdu-Reader-<版本>-win-x64.zip`（约 100 MB），解压后双击里面的 `静读.exe` 即可运行。
 
 - Windows 10 / 11 · 64 位，免安装、不写注册表，删掉文件夹即为卸载
 - 首次运行若弹出「Windows 已保护你的电脑」，点 **更多信息 → 仍要运行**（无数字签名，属正常提示）
