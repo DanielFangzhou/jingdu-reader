@@ -35,7 +35,7 @@ cat > "$OUT/resources/app/package.json" <<'JSON'
 {
   "name": "jingdu-reader",
   "productName": "静读",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "静读 · 本地离线电子书阅读器",
   "main": "main.js",
   "private": true,
@@ -68,6 +68,7 @@ cat > "$OUT/使用说明.txt" <<'TXT'
 · 标签栏右侧的 + 等于「回书架再挑一本」。
 · Ctrl+Tab / Ctrl+Shift+Tab 切换标签，Ctrl+1～9 直接跳到第 N 个标签。
 · 同时开很多本会占内存，关掉不看的标签即可释放。
+· 彻底退出再打开时，上次开着的标签会全部恢复，各自回到原来的位置（可在「排版设置 → 启动与恢复」里关闭）。
 
 【数据位置】
 所有书籍、书签、笔记、阅读进度都保存在本目录的 user-data 文件夹里。

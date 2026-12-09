@@ -103,7 +103,7 @@ function createWindow () {
   // 关闭按钮 = 隐藏（除非在设置里选择直接退出）
   win.on('close', (e) => {
     if (quitting) return
-    if (settings.quitOnClose) { quitting = true; app.quit(); return }
+    if (settings.quitOnClose) { e.preventDefault(); gracefulQuit(); return }
     e.preventDefault()
     hideWindow()
   })
@@ -166,6 +166,27 @@ function hideWindow () {
   return wasVisible
 }
 
+// ---------------------------------------------------------------- 退出：先让渲染层落盘
+let gracefulQuitting = false
+async function gracefulQuit (timeout = 1600) {
+  if (gracefulQuitting) return true
+  gracefulQuitting = true
+  quitting = true
+  try {
+    if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+      await Promise.race([
+        win.webContents.executeJavaScript(
+          '(window.__app && window.__app.beforeQuit) ? window.__app.beforeQuit() : true', true),
+        new Promise((resolve) => setTimeout(resolve, timeout)),
+      ])
+    }
+  } catch (err) {
+    console.warn('[quit] 保存会话失败：', err && err.message ? err.message : err)
+  }
+  app.quit()
+  return true
+}
+
 function toggleWindow () {
   if (!win) return createWindow()
   if (win.isVisible() && win.isFocused()) hideWindow()
@@ -188,9 +209,8 @@ function createTray () {
     {
       label: '退出（彻底关闭）',
       click: () => {
-        quitting = true
         app.isQuitting = true
-        app.quit()
+        gracefulQuit()
       },
     },
   ])
@@ -391,7 +411,7 @@ ipcMain.handle('win:setFullScreen', (e, on) => {
   win.setFullScreen(!!on)
   return win.isFullScreen()
 })
-ipcMain.handle('win:quit', () => { quitting = true; app.quit(); return true })
+ipcMain.handle('win:quit', () => gracefulQuit())
 ipcMain.handle('win:minimizeToTray', () => { hideWindow(); return true })
 
 ipcMain.handle('hotkey:update', (e, accelerator) => registerHotkey(accelerator))
@@ -451,7 +471,79 @@ async function runAutotest () {
     return
   }
 
-  // 自动隐藏回归测试：空闲隐藏 / 唤出后再隐藏 / 持续活动不隐藏 / 停下后隐藏
+  // 会话恢复测试 第 1 段：开两本书，各翻到不同位置，然后走「彻底退出」流程
+  if (process.argv.includes('--session1')) {
+    await js(`__app.importPaths(${JSON.stringify(paths)})`)
+    await sleep(9000)
+    console.log('[s1] 书库', await js(`JSON.stringify(__app.S.books.map(b => (b.title||'').slice(0, 10)))`))
+
+    await js(`__app.openBook(__app.S.books[0])`)
+    await sleep(6000)
+    await js(`__app.S.reader.goToFraction(0.3)`)
+    await sleep(2200)
+
+    await js(`__app.openBook(__app.S.books[1])`)
+    await sleep(6000)
+    await js(`__app.S.reader.goToFraction(0.62)`)
+    await sleep(2200)
+
+    // 有第三本（PDF）就一并验证混合格式的恢复
+    if (await js(`__app.S.books.length > 2`)) {
+      await js(`__app.openBook(__app.S.books[2])`)
+      await sleep(7000)
+      await js(`__app.S.reader.goToFraction(0.5)`)
+      await sleep(2000)
+    }
+
+    console.log('[s1] 退出前标签', await js(`JSON.stringify({
+      snap: __app.tabSnapshot(),
+      tabs: __app.S.tabs.map(t => ({ t: (t.book.title||'').slice(0, 8), loaded: !!t.loaded, f: +(t.book.progress?.fraction||0).toFixed(2), cfi: !!t.book.progress?.cfi })),
+      tabEls: document.querySelectorAll('#tabs .tab').length,
+    })`))
+    await shot('s01-before-quit')
+    // 走和托盘「退出（彻底关闭）」完全相同的路径
+    await gracefulQuit()
+    return
+  }
+
+  // 会话恢复测试 第 2 段：重启后应当把两本书的标签全部还原，各自位置不串
+  if (process.argv.includes('--session2')) {
+    await sleep(7000)
+    const dump = () => js(`JSON.stringify({
+      snap: __app.tabSnapshot(),
+      tabs: __app.S.tabs.map(t => ({ t: (t.book.title||'').slice(0, 8), loaded: !!t.loaded, host: !!t.host, f: +(t.book.progress?.fraction||0).toFixed(2) })),
+      tabEls: document.querySelectorAll('#tabs .tab').length,
+      onTabs: document.querySelectorAll('#tabs .tab.on').length,
+      visHosts: document.querySelectorAll('.tab-view.on').length,
+      barHidden: document.querySelector('#tabbar').classList.contains('hidden'),
+      title: document.querySelector('#book-title').textContent,
+      activeFrac: +(__app.S.reader?.location?.fraction || 0).toFixed(2),
+      tocItems: document.querySelectorAll('#pane-toc .toc-item').length,
+    })`)
+    console.log('[s2] 启动后', await dump())
+    await shot('s02-restored')
+
+    // 点回第一个标签（恢复时是懒加载的壳），应当解析出来并停在上次的位置
+    await js(`(async () => { const t = __app.S.tabs[0]; await __app.activateTab(t.id) })()`)
+    await sleep(6500)
+    console.log('[s2] 切到第一个标签', await dump())
+    await shot('s03-first-tab')
+
+    // 关掉一个标签 → 快照应同步减少
+    await js(`__app.closeTab(__app.S.tabs[1].id)`)
+    await sleep(1200)
+    console.log('[s2] 关闭一个标签后', await js(`JSON.stringify(__app.tabSnapshot())`))
+
+    // 关掉全部 → 快照应为空
+    await js(`__app.closeAllTabs()`)
+    await sleep(1200)
+    console.log('[s2] 全部关闭后', await js(`JSON.stringify(__app.tabSnapshot())`))
+    await shot('s04-all-closed')
+    app.quit()
+    return
+  }
+
+
   if (process.argv.includes('--idletest')) {
     const SEC = Number(process.env.IDLE_SEC || 5)
     const idle = () => js(`JSON.stringify(__app.S.__idle)`)

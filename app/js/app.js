@@ -40,6 +40,9 @@ const DEFAULT_SETTINGS = {
   shelfSort: 'recent',
   sidebarOpen: true,
   lastBookId: '',
+  restoreTabs: true,
+  openTabs: [],
+  activeTabBookId: '',
 }
 
 const SUPPORTED = ['epub', 'mobi', 'azw3', 'azw', 'prc', 'txt', 'fb2', 'fbz', 'cbz', 'pdf']
@@ -101,10 +104,13 @@ async function init () {
   const about = $('#about-line')
   if (about) about.textContent = `静读 v${S.info.version} · 本地离线 · 书籍与进度保存在 ${S.info.dataDir}`
 
-  // 自动续读上次的书
-  const last = S.books.find(b => b.id === S.settings.lastBookId)
-  if (S.settings.autoResume && last && last.progress?.at) {
-    setTimeout(() => openBook(last, { silent: true }).catch(() => {}), 220)
+  // 恢复上次开着的标签（不再只恢复最后看的那一本）
+  const restored = S.settings.restoreTabs !== false && restoreSession()
+  if (!restored && S.settings.autoResume) {
+    const last = S.books.find(b => b.id === S.settings.lastBookId)
+    if (last && last.progress?.at) {
+      setTimeout(() => openBook(last, { silent: true }).catch(() => {}), 220)
+    }
   }
 
   setInterval(tickReadingTime, 20000)
@@ -132,7 +138,7 @@ function bindChrome () {
   if (S.settings.alwaysOnTop) window.desktop.win.setAlwaysOnTop(true)
   $('#btn-data-dir').onclick = () => window.desktop.fs.reveal('')
 
-  window.addEventListener('beforeunload', () => { flushLibraryNow() })
+  window.addEventListener('beforeunload', () => { try { beforeQuit() } catch { flushLibraryNow() } })
 }
 
 // ============================================================ 设置
@@ -564,6 +570,11 @@ async function showShelf () {
   renderShelf()
 }
 
+/** 创建一个标签壳：先占位，激活时才真正解析书籍内容（恢复多个标签时启动快） */
+function newTab (b, extra = {}) {
+  return { id: uid(), book: b, reader: null, host: null, toc: [], pane: 'toc', search: null, loaded: false, ...extra }
+}
+
 async function openBook (b, { restart = false, silent = false } = {}) {
   const exists = b.rel ? await window.desktop.books.exists(b.rel) : false
   if (!exists) {
@@ -573,7 +584,7 @@ async function openBook (b, { restart = false, silent = false } = {}) {
 
   // 这本书已经开着 → 直接切过去，同一本书不重复占一个标签
   const already = tabOf(b.id)
-  if (already && !restart) { activateTab(already.id); return }
+  if (already && !restart) { await activateTab(already.id); return }
   if (already && restart) closeTab(already.id, { silent: true })
 
   if (S.tabs.length >= MAX_TABS) {
@@ -583,44 +594,56 @@ async function openBook (b, { restart = false, silent = false } = {}) {
 
   hideSelection()
   hideContextMenu()
-  S.current = b
-  S.pane = 'toc'
 
+  const tab = newTab(b)
+  S.tabs.push(tab)
+  // 只让新标签显示，否则新书会和上一本叠在同一个位置
+  for (const x of S.tabs) x.host?.classList.toggle('on', x.id === tab.id)
+  await activateTab(tab.id, { restart, silent })
+}
+
+/** 把阅读界面的外壳（标题栏、侧栏、状态栏）切换到某个标签 */
+function showReaderChrome (t) {
   $('#shelf').classList.add('hidden')
   $('#reader').classList.remove('hidden')
   $('#statusbar').classList.remove('hidden')
   $$('.reader-only').forEach(el => el.classList.remove('hidden'))
   $('#btn-shelf').classList.remove('hidden')
-  $('#book-title').textContent = b.title || '未命名'
-  $('#book-sub').textContent = b.author || ''
+  $('#loading').classList.add('hidden')
+  $('#book-title').textContent = t.book.title || '未命名'
+  $('#book-sub').textContent = t.book.author || ''
   $('#reader').classList.toggle('side-closed', !S.settings.sidebarOpen)
   $('#reader').classList.toggle('turn-zones', !!S.settings.clickTurn)
-  $('#loading').classList.remove('hidden')
-  $('#loading-text').textContent = '正在打开《' + (b.title || '未命名') + '》…'
-  $('#pane-toc').innerHTML = ''
-  $('#pane-marks').innerHTML = ''
-  $('#pane-search').innerHTML = ''
-  const si = $('#search-input'); if (si) si.value = ''
-  switchPane('toc', { keepReader: true })
+}
 
-  // 每个标签一个独立容器，切换标签时只切 display，不销毁视图
+/** 真正解析一本书：建容器、建阅读器、打开到上次位置 */
+async function loadTab (t, { restart = false, silent = false } = {}) {
+  const b = t.book
+  const isActive = () => t.id === S.activeId
+
   const host = document.createElement('div')
   host.className = 'tab-view'
+  host.classList.toggle('on', isActive())
   $('#stage').insertBefore(host, $('#turn-left'))
+  t.host = host
 
   const isPdf = String(b.format || '').toLowerCase() === 'pdf'
   const reader = isPdf ? new PdfReader(host) : new BookReader(host)
+  t.reader = reader
+  if (isActive()) S.reader = reader
 
-  const tab = { id: uid(), book: b, reader, host, toc: [], pane: 'toc', search: null }
-  S.tabs.push(tab)
-  S.activeId = tab.id
-  S.reader = reader
-  S.current = b
-  // 只显示新标签，否则新书会和上一本叠在同一个位置
-  for (const x of S.tabs) x.host.classList.toggle('on', x.id === tab.id)
-  updateTabbar()
+  if (isActive()) {
+    $('#loading').classList.remove('hidden')
+    $('#loading-text').textContent = '正在打开《' + (b.title || '未命名') + '》…'
+    $('#pane-toc').innerHTML = ''
+    $('#pane-marks').innerHTML = ''
+    $('#pane-search').innerHTML = ''
+    const si = $('#search-input'); if (si) si.value = ''
+    S.pane = 'toc'
+    switchPane('toc', { keepReader: true })
+  }
 
-  reader.addEventListener('relocate', (e) => onRelocate(e.detail, tab))
+  reader.addEventListener('relocate', (e) => onRelocate(e.detail, t))
   reader.addEventListener('zoom', (e) => {
     toast('缩放 ' + Math.round(e.detail.zoom * 100) + '%')
   })
@@ -660,14 +683,15 @@ async function openBook (b, { restart = false, silent = false } = {}) {
     reader.setAnnotations(b.highlights || [])
     b.format = b.format || (book ? 'epub' : b.format)
     if (!b.tocCount) b.tocCount = countTOC(book?.toc)
-    tab.toc = book?.toc || []
-    $('#loading').classList.add('hidden')
+    t.toc = book?.toc || []
+    t.loaded = true
     // 打开期间用户没切走才刷新侧栏，否则会覆盖别的书的目录
-    if (tab.id === S.activeId) {
-      renderTOC(tab.toc)
+    if (isActive()) {
+      $('#loading').classList.add('hidden')
+      renderTOC(t.toc)
       renderMarks()
       renderInfo()
-      updateStatusFromTab(tab)
+      updateStatusFromTab(t)
       setSettings({ lastBookId: b.id })
     }
     // 记录打开
@@ -682,7 +706,7 @@ async function openBook (b, { restart = false, silent = false } = {}) {
     $('#loading').classList.add('hidden')
     toast('打开失败：' + (err?.message || err), 4000)
     // 打不开就把这个标签收掉，不留下空白页
-    closeTab(tab.id, { silent: true })
+    closeTab(t.id, { silent: true })
   }
 }
 
@@ -731,9 +755,19 @@ function updateTabbar () {
   if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 
-/** 离开一个标签时记住它的侧栏状态与滚动位置 */
+/** 离开一个标签时记住它的阅读位置、侧栏状态与滚动位置 */
 function saveTabUi (t) {
   if (!t) return
+  const loc = t.reader?.location
+  if (loc?.cfi && t.book) {
+    // 切走时也要把位置写回书里，否则后台标签的进度会停在上一次 relocate
+    t.book.progress = {
+      cfi: loc.cfi,
+      fraction: loc.fraction || 0,
+      chapter: loc.tocItem?.label || t.book.progress?.chapter || '',
+      at: Date.now(),
+    }
+  }
   t.pane = S.pane
   t.tocScroll = $('#pane-toc')?.scrollTop || 0
   t.marksScroll = $('#pane-marks')?.scrollTop || 0
@@ -779,7 +813,7 @@ function updateStatusFromTab (t) {
   t.reader?.setMarginalHead?.(chapter)
 }
 
-function activateTab (id) {
+async function activateTab (id, opts = {}) {
   const t = S.tabs.find(x => x.id === id)
   if (!t) return
   const prev = activeTab()
@@ -796,20 +830,18 @@ function activateTab (id) {
   S.activeId = id
   S.current = t.book
   S.reader = t.reader
-  for (const x of S.tabs) x.host.classList.toggle('on', x.id === id)
+  for (const x of S.tabs) x.host?.classList.toggle('on', x.id === id)
 
-  $('#shelf').classList.add('hidden')
-  $('#reader').classList.remove('hidden')
-  $('#statusbar').classList.remove('hidden')
-  $$('.reader-only').forEach(el => el.classList.remove('hidden'))
-  $('#btn-shelf').classList.remove('hidden')
-  $('#loading').classList.add('hidden')
-  $('#book-title').textContent = t.book.title || '未命名'
-  $('#book-sub').textContent = t.book.author || ''
-  $('#reader').classList.toggle('side-closed', !S.settings.sidebarOpen)
-  $('#reader').classList.toggle('turn-zones', !!S.settings.clickTurn)
-
+  showReaderChrome(t)
   updateTabbar()
+
+  // 恢复会话时只建了标签壳，第一次点开才真正解析
+  if (!t.loaded) {
+    await loadTab(t, opts)
+    persistTabs()
+    return
+  }
+
   restoreTabPanes(t)
   updateStatusFromTab(t)
 
@@ -826,6 +858,7 @@ function activateTab (id) {
 
   setSettings({ lastBookId: t.book.id })
   saveLibrary()
+  persistTabs()
 }
 
 function cycleTab (dir) {
@@ -865,11 +898,12 @@ function closeTab (id, { silent = false } = {}) {
   }
   updateTabbar()
   saveLibrary()
+  persistTabs()
   updateShelfCard(t.book)
   if (!silent) toast(`已关闭《${t.book.title || '未命名'}》`)
 }
 
-function closeOtherTabs (keepId) {
+async function closeOtherTabs (keepId) {
   const keep = S.tabs.find(t => t.id === keepId)
   if (!keep) return
   for (const t of [...S.tabs]) {
@@ -879,11 +913,12 @@ function closeOtherTabs (keepId) {
   }
   S.tabs = [keep]
   updateTabbar()
-  if (S.activeId !== keepId) activateTab(keepId)
+  if (S.activeId !== keepId) await activateTab(keepId)
   saveLibrary()
+  persistTabs()
 }
 
-function closeAllTabs () {
+async function closeAllTabs () {
   for (const t of [...S.tabs]) {
     try { t.reader?.close() } catch { /* ignore */ }
     try { t.host?.remove() } catch { /* ignore */ }
@@ -894,6 +929,7 @@ function closeAllTabs () {
   S.current = null
   updateTabbar()
   saveLibrary()
+  persistTabs()
   showShelf()
 }
 
@@ -1518,6 +1554,7 @@ function bindStylePanel () {
   sw('#set-clickturn', 'clickTurn', (v) => $('#reader').classList.toggle('turn-zones', v))
   sw('#set-ontop', 'alwaysOnTop', (v) => { window.desktop.win.setAlwaysOnTop(v); $('#btn-top').classList.toggle('on', v) })
   sw('#set-quitclose', 'quitOnClose')
+  sw('#set-restoretabs', 'restoreTabs')
 
   $('#set-autohide').onchange = (e) => {
     const v = clamp(Number(e.target.value) || 0, 0, 600)
@@ -1570,6 +1607,7 @@ function syncStylePanel () {
   $('#set-clickturn').classList.toggle('on', !!s.clickTurn)
   $('#set-ontop').classList.toggle('on', !!s.alwaysOnTop)
   $('#set-quitclose').classList.toggle('on', !!s.quitOnClose)
+  $('#set-restoretabs').classList.toggle('on', s.restoreTabs !== false)
   $('#set-autohide').value = s.autoHideSeconds || 0
   $('#set-hotkey').value = s.hotkey || ''
 }
@@ -1767,9 +1805,89 @@ function flushLibraryNow () {
   window.desktop.library.save({ version: 1, books: S.books }).catch(() => {})
 }
 
+// ============================================================ 会话（标签）持久化
+/** 当前开着的标签快照：书 id 的顺序 + 激活的那本 */
+function tabSnapshot () {
+  return {
+    openTabs: S.tabs.map(t => t.book?.id).filter(Boolean),
+    activeTabBookId: (S.tabs.find(t => t.id === S.activeId) || {}).book?.id || '',
+  }
+}
+
+let tabSaveTimer = null
+function persistTabs () {
+  clearTimeout(tabSaveTimer)
+  tabSaveTimer = setTimeout(persistTabsNow, 260)
+}
+
+function persistTabsNow () {
+  clearTimeout(tabSaveTimer)
+  const snap = tabSnapshot()
+  S.settings = { ...S.settings, ...snap }
+  return window.desktop.settings.save(snap).catch(() => {})
+}
+
+/** 把所有标签的当前阅读位置写回各自的书记录（后台标签不会触发 relocate） */
+function captureAllProgress () {
+  for (const t of S.tabs) {
+    const loc = t.reader?.location
+    if (loc?.cfi && t.book) {
+      t.book.progress = {
+        cfi: loc.cfi,
+        fraction: loc.fraction || 0,
+        chapter: loc.tocItem?.label || t.book.progress?.chapter || '',
+        at: Date.now(),
+      }
+    }
+  }
+}
+
+/** 退出前调用：等书库和会话都写进磁盘再让主进程退出 */
+async function beforeQuit () {
+  try {
+    saveTabUi(activeTab())
+    captureAllProgress()
+    if (tabSnapshot().openTabs.length) persistTabsNow()
+  } catch (err) { console.warn(err) }
+  const snap = tabSnapshot()
+  await Promise.all([
+    window.desktop.library.save({ version: 1, books: S.books }).catch(() => {}),
+    window.desktop.settings.save(snap).catch(() => {}),
+  ])
+  return true
+}
+
+/** 启动时按上次的快照重建标签；返回是否恢复出了标签 */
+function restoreSession () {
+  const ids = Array.isArray(S.settings.openTabs) ? S.settings.openTabs : []
+  const seen = new Set()
+  const books = []
+  for (const id of ids) {
+    if (seen.has(id)) continue
+    const b = S.books.find(x => x.id === id)
+    if (!b) continue
+    seen.add(id)
+    books.push(b)
+    if (books.length >= MAX_TABS) break
+  }
+  if (!books.length) return false
+
+  for (const b of books) S.tabs.push(newTab(b))
+  updateTabbar()
+
+  const activeBook = S.books.find(b => b.id === S.settings.activeTabBookId) || books[books.length - 1]
+  const t = activeBook ? tabOf(activeBook.id) : null
+
+  if (!S.settings.autoResume || !t) { showShelf(); return true }
+  setTimeout(() => { activateTab(t.id).catch(() => {}) }, 220)
+  return true
+}
+
 // ============================================================ 调试接口（本地使用）
 globalThis.__app = {
   S, importPaths, openBook, showShelf, setSettings, doSearch, addBookmark, switchPane, flushLibraryNow,
   // 多标签测试用
   activateTab, closeTab, closeOtherTabs, closeAllTabs, cycleTab, updateTabbar,
+  // 会话恢复
+  beforeQuit, captureAllProgress, persistTabs, persistTabsNow, restoreSession, tabSnapshot, loadTab,
 }
