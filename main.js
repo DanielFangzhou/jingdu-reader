@@ -550,6 +550,157 @@ async function runAutotest () {
     return
   }
 
+  // 多标签：同时打开多本书、切换、关闭
+  if (process.argv.includes('--tabtest')) {
+    const st = () => js(`JSON.stringify({
+      tabs: __app.S.tabs.map(t => ({ title: (t.book.title||'').slice(0,10), toc: (t.toc||[]).length, frac: +(t.book.progress?.fraction||0).toFixed(2) })),
+      activeTitle: ((__app.S.tabs.find(t => t.id === __app.S.activeId)||{}).book||{}).title,
+      barHidden: document.querySelector('#tabbar').classList.contains('hidden'),
+      tabEls: document.querySelectorAll('#tabs .tab').length,
+      onTabs: document.querySelectorAll('#tabs .tab.on').length,
+      hosts: document.querySelectorAll('.tab-view').length,
+      visHosts: document.querySelectorAll('.tab-view.on').length,
+      titlebar: document.querySelector('#book-title').textContent,
+      tocItems: document.querySelectorAll('#pane-toc .toc-item').length,
+      chapter: document.querySelector('#st-chapter').textContent,
+      percent: document.querySelector('#st-percent').textContent,
+    })`)
+    const log = async (tag) => console.log('[tab] ' + tag, await st())
+
+    await js(`__app.importPaths(${JSON.stringify(paths)})`)
+    await sleep(9000)
+    console.log('[tab] 书架', await js(`JSON.stringify(__app.S.books.map(b => ({ t: (b.title||'').slice(0,12), f: b.format })))`))
+
+    // 1) 打开第一本
+    await js(`__app.openBook(__app.S.books[0])`)
+    await sleep(6500)
+    await log('1) 打开第一本')
+    await shot('t01-one')
+
+    // 在第一本里翻到中间，记下位置
+    await js(`__app.S.reader.goToFraction(0.35)`)
+    await sleep(2000)
+    console.log('[tab] 第一本位置', await js(`JSON.stringify(__app.S.current.progress)`))
+
+    // 2) 第一本不关，直接打开第二本
+    await js(`__app.openBook(__app.S.books[1])`)
+    await sleep(6500)
+    await log('2) 再开第二本')
+    await shot('t02-two')
+
+    // 3) 第二本翻页，确认进度不串到第一本
+    await js(`__app.S.reader.goToFraction(0.7)`)
+    await sleep(2000)
+    console.log('[tab] 各书进度', await js(`JSON.stringify(__app.S.books.map(b => ({ t: (b.title||'').slice(0,10), frac: +(b.progress?.fraction||0).toFixed(2) })))`))
+
+    // 4) 切回第一本：位置、目录、状态栏都应属于第一本
+    await js(`__app.activateTab(__app.S.tabs[0].id)`)
+    await sleep(2800)
+    await log('4) 切回第一本')
+    console.log('[tab] 第一本恢复', await js(`JSON.stringify({
+      frac: +(__app.S.reader?.location?.fraction||0).toFixed(2),
+      page: __app.S.reader?.pageInfo,
+      matchSaved: __app.S.reader?.location?.cfi === __app.S.current.progress?.cfi,
+    })`))
+    await shot('t03-back')
+
+    // 5) 标签轮换
+    await js(`__app.cycleTab(1)`)
+    await sleep(2200)
+    await log('5) 轮换到下一个标签')
+    await js(`__app.cycleTab(-1)`)
+    await sleep(2200)
+    await log('5b) 转回来')
+
+    // 5c) 回书架：标签必须保留（原来会被销毁）
+    await js(`__app.showShelf()`)
+    await sleep(1200)
+    await log('5c) 回书架（标签应保留）')
+    await shot('t06-shelf-with-tabs')
+
+    // 5d) 从书架点标签回到阅读
+    await js(`document.querySelectorAll('#tabs .tab')[1]?.click()`)
+    await sleep(2600)
+    await log('5d) 点第二个标签返回')
+
+    // 5e) 真实点击第一个标签
+    await js(`document.querySelectorAll('#tabs .tab')[0]?.click()`)
+    await sleep(2400)
+    await log('5e) 点击第一个标签')
+
+    // 6) 重复打开同一本：应只切换，不新增标签
+    await js(`__app.openBook(__app.S.books[0])`)
+    await sleep(1800)
+    await log('6) 重复打开同一本')
+
+    // 7) 点非激活标签上的 × 关闭
+    const visBefore = await js(`__app.S.tabs.length`)
+    await js(`(() => { const t = [...document.querySelectorAll('#tabs .tab')].find(el => !el.classList.contains('on')); t?.querySelector('.tab-close')?.click() })()`)
+    await sleep(2000)
+    await log(`7) 点 × 关闭非激活标签（原 ${visBefore} 个）`)
+
+    // 8) 点激活标签上的 × 关闭 → 没有标签了，回书架
+    await js(`document.querySelector('#tabs .tab.on .tab-close')?.click()`)
+    await sleep(1800)
+    await log('8) 关闭最后一个标签')
+    console.log('[tab] 书架可见 =', await js(`!document.querySelector('#shelf').classList.contains('hidden')`))
+    await shot('t05-shelf')
+
+    app.quit()
+    return
+  }
+
+  // PDF 与普通书在同一次会话里共存
+  if (process.argv.includes('--pdftab')) {
+    const info = () => js(`JSON.stringify({
+      tabs: __app.S.tabs.length,
+      cls: __app.S.reader?.constructor?.name,
+      title: document.querySelector('#book-title').textContent,
+      visHosts: document.querySelectorAll('.tab-view.on').length,
+      onPages: document.querySelectorAll('.tab-view.on .pdf-page').length,
+      allPages: document.querySelectorAll('.pdf-page').length,
+      pageW: Math.round((document.querySelector('.tab-view.on .pdf-page')?.getBoundingClientRect().width) || 0),
+      stageW: document.querySelector('.tab-view.on .pdf-stage')?.clientWidth || 0,
+      pageInfo: __app.S.reader?.pageInfo,
+      tocItems: document.querySelectorAll('#pane-toc .toc-item').length,
+      percent: document.querySelector('#st-percent').textContent,
+    })`)
+
+    await js(`__app.importPaths(${JSON.stringify(paths)})`)
+    await sleep(10000)
+    console.log('[pdftab] 书库', await js(`JSON.stringify(__app.S.books.map(b => b.format))`))
+
+    await js(`__app.openBook(__app.S.books.find(b => b.format !== 'pdf'))`)
+    await sleep(6500)
+    console.log('[pdftab] 1) 普通书', await info())
+    await js(`__app.S.reader.goToFraction(0.5)`)
+    await sleep(1500)
+    await shot('pt01-book')
+
+    await js(`__app.openBook(__app.S.books.find(b => b.format === 'pdf'))`)
+    await sleep(7500)
+    console.log('[pdftab] 2) 再开 PDF', await info())
+    await shot('pt02-pdf')
+
+    // PDF 翻到第 3 页
+    await js(`__app.S.reader.goTo('pdf:3')`)
+    await sleep(2500)
+    console.log('[pdftab] 2b) PDF 翻到第3页', await info())
+
+    await js(`__app.activateTab(__app.S.tabs[0].id)`)
+    await sleep(2800)
+    console.log('[pdftab] 3) 切回普通书', await info())
+    await shot('pt03-back')
+
+    await js(`__app.activateTab(__app.S.tabs[1].id)`)
+    await sleep(2800)
+    console.log('[pdftab] 4) 再切回 PDF', await info())
+    await shot('pt04-pdf-again')
+
+    app.quit()
+    return
+  }
+
   if (process.argv.includes('--pdftest')) {
     await js(`__app.importPaths(${JSON.stringify(paths)})`)
     await sleep(10000)
@@ -581,7 +732,7 @@ async function runAutotest () {
 
     console.log('[pdf geom]', await js(`JSON.stringify({
       win: innerWidth,
-      hostW: document.querySelector('#view-host')?.clientWidth,
+      hostW: document.querySelector('.tab-view.on')?.clientWidth,
       stageW: document.querySelector('.pdf-stage')?.clientWidth,
       stageScrollW: document.querySelector('.pdf-stage')?.scrollWidth,
       pageW: Math.round(document.querySelector('.pdf-page')?.getBoundingClientRect().width || 0),
@@ -641,7 +792,7 @@ async function runAutotest () {
     // ---- 搜索
     await js(`document.querySelector('#btn-search').click()`)
     await sleep(400)
-    await js(`__app.doSearch('山间')`)
+    await js(`__app.doSearch(${JSON.stringify(process.env.PDF_QUERY || '山间')})`)
     await sleep(6000)
     await shot('p05-search')
     console.log('[pdf search]', await js(`JSON.stringify({ head: document.querySelector('#pane-search .sr-head')?.textContent, items: document.querySelectorAll('#pane-search .sr-item').length })`))
@@ -659,7 +810,7 @@ async function runAutotest () {
     await sleep(6000)
     const before = await js(`JSON.stringify({ cfi: __app.S.reader?.location?.cfi, page: __app.S.reader?.pageInfo })`)
     await js(`(() => {
-      const w = (window.__wheelTarget = document.querySelector('#view-host iframe')?.contentWindow || window)
+      const w = (window.__wheelTarget = document.querySelector('.tab-view.on iframe')?.contentWindow || window)
       for (let i = 0; i < 3; i++) w.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }))
     })()`)
     await sleep(2000)

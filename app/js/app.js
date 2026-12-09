@@ -48,12 +48,17 @@ const FORMAT_LABEL = { epub: 'EPUB', mobi: 'MOBI', azw3: 'AZW3', azw: 'AZW', prc
 const HIGHLIGHT_COLORS = ['#f5d76e', '#a8d8b9', '#9ec7e8', '#f2a7a0']
 
 // ============================================================ 状态
+/** 同时打开的书本上限（每本都是一个完整的渲染视图，占内存） */
+const MAX_TABS = 8
+
 const S = {
   info: null,
   settings: { ...DEFAULT_SETTINGS },
   books: [],
-  current: null,
-  reader: null,
+  current: null,          // 指向 S.tabs 中激活标签的书
+  reader: null,           // 指向激活标签的阅读器（其余标签的实例存在 tab 里）
+  tabs: [],               // [{ id, book, reader, host, toc, pane, search, ... }]
+  activeId: '',           // 激活标签的 id
   pane: 'toc',
   saveTimer: null,
   progressSaving: false,
@@ -91,6 +96,7 @@ async function init () {
   applyUiTheme()
   syncStylePanel()
   renderShelf()
+  updateTabbar()
 
   const about = $('#about-line')
   if (about) about.textContent = `静读 v${S.info.version} · 本地离线 · 书籍与进度保存在 ${S.info.dataDir}`
@@ -254,6 +260,7 @@ async function renameBook (b) {
   saveLibrary()
   renderShelf()
   if (S.current?.id === b.id) $('#book-title').textContent = title
+  if (tabOf(b.id)) updateTabbar()
 }
 
 async function removeBook (b) {
@@ -262,7 +269,9 @@ async function removeBook (b) {
   S.books = S.books.filter(x => x.id !== b.id)
   if (b.rel) await window.desktop.books.removeFile(b.rel).catch(() => {})
   if (b.coverRel) await window.desktop.books.removeFile(b.coverRel).catch(() => {})
-  if (S.current?.id === b.id) { S.current = null; showShelf() }
+  // 这本书如果正开着，顺手关掉它的标签
+  const t = tabOf(b.id)
+  if (t) closeTab(t.id, { silent: true })
   saveLibraryNow()
   renderShelf()
   toast('已移出书架')
@@ -531,7 +540,8 @@ async function makeTypographicCover (title, author) {
 
 // ============================================================ 打开书籍
 async function showShelf () {
-  closeReader()
+  // 回书架只切换视图，不关标签：书还在后台开着，点上面的标签就回来
+  saveTabUi(activeTab())
   $('#shelf').classList.remove('hidden')
   $('#reader').classList.add('hidden')
   $('#statusbar').classList.add('hidden')
@@ -540,6 +550,17 @@ async function showShelf () {
   $$('.reader-only').forEach(el => el.classList.add('hidden'))
   $('#btn-shelf').classList.add('hidden')
   $('#style-panel').classList.remove('open')
+  $('#loading').classList.add('hidden')
+  // 状态栏留着上本书的内容也没关系（已隐藏），但清掉更干净
+  $('#st-chapter').textContent = '—'
+  $('#st-percent').textContent = '0%'
+  $('#st-page').textContent = ''
+  $('#st-clock').textContent = ''
+  $('#progress').value = '0'
+  S.searchToken++
+  S.searching = false
+  S.current = null
+  S.reader = null
   renderShelf()
 }
 
@@ -549,6 +570,17 @@ async function openBook (b, { restart = false, silent = false } = {}) {
     toast('书籍文件不存在，可能已被移动或删除', 3200)
     return
   }
+
+  // 这本书已经开着 → 直接切过去，同一本书不重复占一个标签
+  const already = tabOf(b.id)
+  if (already && !restart) { activateTab(already.id); return }
+  if (already && restart) closeTab(already.id, { silent: true })
+
+  if (S.tabs.length >= MAX_TABS) {
+    toast(`最多同时打开 ${MAX_TABS} 本书，先关掉几个标签吧`, 3600)
+    return
+  }
+
   hideSelection()
   hideContextMenu()
   S.current = b
@@ -564,18 +596,31 @@ async function openBook (b, { restart = false, silent = false } = {}) {
   $('#reader').classList.toggle('side-closed', !S.settings.sidebarOpen)
   $('#reader').classList.toggle('turn-zones', !!S.settings.clickTurn)
   $('#loading').classList.remove('hidden')
-  $('#loading-text').textContent = '正在打开…'
+  $('#loading-text').textContent = '正在打开《' + (b.title || '未命名') + '》…'
   $('#pane-toc').innerHTML = ''
   $('#pane-marks').innerHTML = ''
   $('#pane-search').innerHTML = ''
+  const si = $('#search-input'); if (si) si.value = ''
   switchPane('toc', { keepReader: true })
 
-  if (S.reader) { S.reader.close(); S.reader = null }
-  const isPdf = String(b.format || '').toLowerCase() === 'pdf'
-  const reader = isPdf ? new PdfReader($('#view-host')) : new BookReader($('#view-host'))
-  S.reader = reader
+  // 每个标签一个独立容器，切换标签时只切 display，不销毁视图
+  const host = document.createElement('div')
+  host.className = 'tab-view'
+  $('#stage').insertBefore(host, $('#turn-left'))
 
-  reader.addEventListener('relocate', (e) => onRelocate(e.detail))
+  const isPdf = String(b.format || '').toLowerCase() === 'pdf'
+  const reader = isPdf ? new PdfReader(host) : new BookReader(host)
+
+  const tab = { id: uid(), book: b, reader, host, toc: [], pane: 'toc', search: null }
+  S.tabs.push(tab)
+  S.activeId = tab.id
+  S.reader = reader
+  S.current = b
+  // 只显示新标签，否则新书会和上一本叠在同一个位置
+  for (const x of S.tabs) x.host.classList.toggle('on', x.id === tab.id)
+  updateTabbar()
+
+  reader.addEventListener('relocate', (e) => onRelocate(e.detail, tab))
   reader.addEventListener('zoom', (e) => {
     toast('缩放 ' + Math.round(e.detail.zoom * 100) + '%')
   })
@@ -615,33 +660,251 @@ async function openBook (b, { restart = false, silent = false } = {}) {
     reader.setAnnotations(b.highlights || [])
     b.format = b.format || (book ? 'epub' : b.format)
     if (!b.tocCount) b.tocCount = countTOC(book?.toc)
-    renderTOC(book?.toc || [])
-    renderMarks()
-    renderInfo()
+    tab.toc = book?.toc || []
     $('#loading').classList.add('hidden')
-    if (!silent) { /* no-op */ }
+    // 打开期间用户没切走才刷新侧栏，否则会覆盖别的书的目录
+    if (tab.id === S.activeId) {
+      renderTOC(tab.toc)
+      renderMarks()
+      renderInfo()
+      updateStatusFromTab(tab)
+      setSettings({ lastBookId: b.id })
+    }
     // 记录打开
     b.lastReadAt = Date.now()
     b.openedCount = (b.openedCount || 0) + 1
-    setSettings({ lastBookId: b.id })
     saveLibrary()
     updateStatusbar()
+    updateTabbar()
+    if (!silent) { /* no-op */ }
   } catch (err) {
     console.error(err)
     $('#loading').classList.add('hidden')
     toast('打开失败：' + (err?.message || err), 4000)
+    // 打不开就把这个标签收掉，不留下空白页
+    closeTab(tab.id, { silent: true })
   }
 }
 
-function closeReader () {
-  if (S.reader) { S.reader.close(); S.reader = null }
+// ============================================================ 标签（多本书同时打开）
+function tabOf (bookId) { return S.tabs.find(t => t.book?.id === bookId) || null }
+function activeTab () { return S.tabs.find(t => t.id === S.activeId) || null }
+
+function updateTabbar () {
+  const bar = $('#tabbar')
+  const box = $('#tabs')
+  if (!bar || !box) return
+  bar.classList.toggle('hidden', S.tabs.length === 0)
+  box.innerHTML = ''
+  for (const t of S.tabs) {
+    const el = document.createElement('div')
+    el.className = 'tab' + (t.id === S.activeId ? ' on' : '')
+    el.dataset.id = t.id
+    el.title = [t.book.title || '未命名', t.book.author].filter(Boolean).join(' · ')
+    el.innerHTML = `<svg class="i tab-ico"><use href="#i-book"/></svg>
+      <span class="tab-name"></span>
+      <button class="tab-close" title="关闭标签"><svg class="i"><use href="#i-close"/></svg></button>`
+    el.querySelector('.tab-name').textContent = t.book.title || '未命名'
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('.tab-close')) return
+      activateTab(t.id)
+    })
+    el.addEventListener('auxclick', (e) => {
+      if (e.button === 1) { e.preventDefault(); closeTab(t.id) }
+    })
+    el.querySelector('.tab-close').addEventListener('click', (e) => {
+      e.stopPropagation()
+      closeTab(t.id)
+    })
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      contextMenu(e.clientX, e.clientY, [
+        { label: '关闭标签', icon: '#i-close', action: () => closeTab(t.id) },
+        { label: '关闭其他标签', icon: '#i-trash', action: () => closeOtherTabs(t.id) },
+        { sep: true },
+        { label: '全部关闭', icon: '#i-trash', danger: true, action: () => closeAllTabs() },
+      ])
+    })
+    box.append(el)
+  }
+  const on = $('.tab.on', box)
+  if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
+/** 离开一个标签时记住它的侧栏状态与滚动位置 */
+function saveTabUi (t) {
+  if (!t) return
+  t.pane = S.pane
+  t.tocScroll = $('#pane-toc')?.scrollTop || 0
+  t.marksScroll = $('#pane-marks')?.scrollTop || 0
+  t.searchScroll = $('#pane-search')?.scrollTop || 0
+}
+
+function restoreTabPanes (t) {
+  switchPane(t.pane || 'toc', { keepReader: true })
+  renderTOC(t.toc || [])
+  renderMarks()
+  renderInfo()
+  const pane = $('#pane-search')
+  const input = $('#search-input')
+  if (input) input.value = t.search?.q || ''
+  if (pane) {
+    if (t.search?.q) {
+      renderSearchResults(pane, t.search.q, t.search.groups || [], t.search.count || 0, !!t.search.done)
+    } else {
+      pane.innerHTML = ''
+    }
+    pane.scrollTop = t.searchScroll || 0
+  }
+  if (t.tocScroll) $('#pane-toc').scrollTop = t.tocScroll
+  if (t.marksScroll) $('#pane-marks').scrollTop = t.marksScroll
+}
+
+/** 用标签自带的阅读器状态刷新状态栏（切换标签时不会触发 relocate） */
+function updateStatusFromTab (t) {
+  if (!t) return
+  const b = t.book
+  const loc = t.reader?.location
+  const chapter = loc?.tocItem?.label || b.progress?.chapter || ''
+  $('#st-chapter').textContent = chapter || b.title || '—'
+  const f = Number.isFinite(loc?.fraction) ? loc.fraction : (b.progress?.fraction || 0)
+  if (!S.draggingSlider) {
+    $('#progress').value = String(f)
+    $('#st-percent').textContent = Math.round(f * 100) + '%'
+  }
+  const { page, pages } = t.reader?.pageInfo || {}
+  $('#st-page').textContent = pages ? `${page}/${pages} 页` : ''
+  $('#st-clock').textContent = ''
+  if (loc?.tocItem?.href) markActiveTOC(loc.tocItem.href)
+  t.reader?.setMarginalHead?.(chapter)
+}
+
+function activateTab (id) {
+  const t = S.tabs.find(x => x.id === id)
+  if (!t) return
+  const prev = activeTab()
+  if (prev && prev.id !== id) saveTabUi(prev)
+
+  // 中止上一个标签还在跑的搜索
+  S.searchToken++
+  S.searching = false
+
+  hideSelection()
+  hideContextMenu()
+  $('#style-panel').classList.remove('open')
+
+  S.activeId = id
+  S.current = t.book
+  S.reader = t.reader
+  for (const x of S.tabs) x.host.classList.toggle('on', x.id === id)
+
+  $('#shelf').classList.add('hidden')
+  $('#reader').classList.remove('hidden')
+  $('#statusbar').classList.remove('hidden')
+  $$('.reader-only').forEach(el => el.classList.remove('hidden'))
+  $('#btn-shelf').classList.remove('hidden')
+  $('#loading').classList.add('hidden')
+  $('#book-title').textContent = t.book.title || '未命名'
+  $('#book-sub').textContent = t.book.author || ''
+  $('#reader').classList.toggle('side-closed', !S.settings.sidebarOpen)
+  $('#reader').classList.toggle('turn-zones', !!S.settings.clickTurn)
+
+  updateTabbar()
+  restoreTabPanes(t)
+  updateStatusFromTab(t)
+
+  // 隐藏的容器尺寸为 0，变可见后必须重新分栏，否则正文会挤成一团
+  requestAnimationFrame(() => {
+    if (S.activeId !== id) return
+    try {
+      t.reader.applyStyle?.(S.settings)
+      t.reader.applyLayout?.(S.settings, $('#stage').clientWidth, $('#stage').clientHeight)
+      t.reader.scheduleReflow?.(80)
+    } catch (err) { console.warn('重排失败', err) }
+    updateStatusFromTab(t)
+  })
+
+  setSettings({ lastBookId: t.book.id })
+  saveLibrary()
+}
+
+function cycleTab (dir) {
+  if (S.tabs.length < 2) return
+  const i = S.tabs.findIndex(t => t.id === S.activeId)
+  const n = (i + dir + S.tabs.length) % S.tabs.length
+  activateTab(S.tabs[n].id)
+}
+
+function closeTab (id, { silent = false } = {}) {
+  const idx = S.tabs.findIndex(t => t.id === id)
+  if (idx < 0) return
+  const t = S.tabs[idx]
+  const wasActive = t.id === S.activeId
+
+  // 关掉前把最后位置写回书里
+  const loc = t.reader?.location
+  if (loc?.cfi) {
+    t.book.progress = {
+      cfi: loc.cfi,
+      fraction: loc.fraction || 0,
+      chapter: loc.tocItem?.label || '',
+      at: Date.now(),
+    }
+  }
+  try { t.reader?.close() } catch (err) { console.warn(err) }
+  try { t.host?.remove() } catch { /* ignore */ }
+  S.tabs.splice(idx, 1)
+
+  if (wasActive) {
+    S.activeId = ''
+    S.reader = null
+    S.current = null
+    const next = S.tabs[Math.min(idx, S.tabs.length - 1)]
+    if (next) activateTab(next.id)
+    else showShelf()
+  }
+  updateTabbar()
+  saveLibrary()
+  updateShelfCard(t.book)
+  if (!silent) toast(`已关闭《${t.book.title || '未命名'}》`)
+}
+
+function closeOtherTabs (keepId) {
+  const keep = S.tabs.find(t => t.id === keepId)
+  if (!keep) return
+  for (const t of [...S.tabs]) {
+    if (t.id === keepId) continue
+    try { t.reader?.close() } catch { /* ignore */ }
+    try { t.host?.remove() } catch { /* ignore */ }
+  }
+  S.tabs = [keep]
+  updateTabbar()
+  if (S.activeId !== keepId) activateTab(keepId)
+  saveLibrary()
+}
+
+function closeAllTabs () {
+  for (const t of [...S.tabs]) {
+    try { t.reader?.close() } catch { /* ignore */ }
+    try { t.host?.remove() } catch { /* ignore */ }
+  }
+  S.tabs = []
+  S.activeId = ''
+  S.reader = null
   S.current = null
-  $('#view-host').innerHTML = ''
+  updateTabbar()
+  saveLibrary()
+  showShelf()
 }
 
 // ============================================================ 阅读界面事件
 function bindReaderChrome () {
   $('#btn-shelf').onclick = () => showShelf()
+  $('#tab-add').onclick = () => {
+    // 回书架挑下一本，当前书的标签保持不动
+    showShelf()
+    setTimeout(() => $('#shelf-search')?.focus?.(), 60)
+  }
   $('#btn-toc').onclick = () => { toggleSidebar('toc') }
   $('#btn-mark').onclick = () => { toggleSidebar('marks') }
   $('#btn-search').onclick = () => { toggleSidebar('search') }
@@ -776,28 +1039,37 @@ function markActiveTOC (href) {
 }
 
 // ============================================================ 位置变化
-function onRelocate (loc) {
+function onRelocate (loc, tab = null) {
+  const t = tab || activeTab()
+  const b = t?.book || S.current
+  if (!b || !loc) return
+  // 进度始终记到事件来源那本书上（后台标签也可能收到迟到的 relocate）
+  if (loc.cfi) {
+    b.progress = {
+      cfi: loc.cfi,
+      fraction: loc.fraction || 0,
+      chapter: loc.tocItem?.label || '',
+      at: Date.now(),
+    }
+    saveLibrary()
+    updateShelfCard(b)
+  }
+  // 后台标签只记进度，不动当前界面
+  if (t && t.id !== S.activeId) return
   if (!S.current) return
+
   hideSelection()
   const chapter = loc.tocItem?.label || ''
   const percent = Math.round((loc.fraction || 0) * 100)
-  S.current.progress = {
-    cfi: loc.cfi,
-    fraction: loc.fraction || 0,
-    chapter,
-    at: Date.now(),
-  }
   $('#st-chapter').textContent = chapter || S.current.title || '—'
   S.reader?.setMarginalHead?.(chapter)
   $('#st-percent').textContent = percent + '%'
   if (!S.draggingSlider) $('#progress').value = String(loc.fraction || 0)
-  const { page, pages } = S.reader.pageInfo
+  const { page, pages } = S.reader?.pageInfo || {}
   $('#st-page').textContent = pages ? `${page}/${pages} 页` : ''
   const remainMin = loc.time?.total
   $('#st-clock').textContent = remainMin > 1 ? `剩余约 ${fmtDuration(remainMin * 60)}` : ''
   if (loc.tocItem?.href) markActiveTOC(loc.tocItem.href)
-  saveLibrary()
-  updateShelfCard(S.current)
 }
 
 function updateStatusbar () { }
@@ -1066,10 +1338,18 @@ function stopSearch () {
 async function doSearch (query) {
   const q = String(query || '').trim()
   const pane = $('#pane-search')
-  if (!q) { pane.innerHTML = ''; stopSearch(); return }
+  if (!q) {
+    pane.innerHTML = ''
+    const t0 = activeTab(); if (t0) t0.search = null
+    stopSearch()
+    return
+  }
   if (!S.reader) return
   const token = ++S.searchToken
   S.searching = true
+  // 搜索结果按书保存，切到别的标签再切回来还在
+  const tab = activeTab()
+  if (tab) tab.search = { q, groups: [], count: 0, done: false }
   pane.innerHTML = `<div class="sr-head">正在搜索 “${escapeHtml(q)}”…</div>`
   let count = 0
   const groups = []
@@ -1098,6 +1378,8 @@ async function doSearch (query) {
 }
 
 function renderSearchResults (pane, q, groups, count, done) {
+  const t = activeTab()
+  if (t && t.search && t.search.q === q) t.search = { q, groups, count, done }
   const scrollTop = pane.scrollTop
   pane.innerHTML = ''
   const head = document.createElement('div')
@@ -1320,7 +1602,14 @@ function onKeyDown (e) {
       case 'd': e.preventDefault(); addBookmark(); break
       case ',': e.preventDefault(); $('#style-panel').classList.toggle('open'); syncStylePanel(); break
       case 'l': e.preventDefault(); showShelf(); break
-      case 'w': e.preventDefault(); window.desktop.win.hide(); break
+      case 'w':
+        e.preventDefault()
+        // Ctrl+Shift+W 关当前标签；Ctrl+W 仍是「隐藏窗口」（隐身需求）
+        if (e.shiftKey) closeTab(S.activeId)
+        else window.desktop.win.hide()
+        break
+      case 'tab':
+        e.preventDefault(); cycleTab(e.shiftKey ? -1 : 1); break
       case '=': case '+':
         e.preventDefault(); bumpFont(1); break
       case '-':
@@ -1329,7 +1618,13 @@ function onKeyDown (e) {
         e.preventDefault()
         if (isPdfBook()) { S.reader?.resetZoom?.(); break }
         setSettings({ fontSize: DEFAULT_SETTINGS.fontSize }); syncStylePanel(); break
-      default: break
+      default:
+        // Ctrl+1..9 跳到第 N 个标签
+        if (/^[1-9]$/.test(e.key) && S.tabs.length) {
+          const t = S.tabs[Number(e.key) - 1]
+          if (t) { e.preventDefault(); activateTab(t.id) }
+        }
+        break
     }
     return
   }
@@ -1473,4 +1768,8 @@ function flushLibraryNow () {
 }
 
 // ============================================================ 调试接口（本地使用）
-globalThis.__app = { S, importPaths, openBook, showShelf, setSettings, doSearch, addBookmark, switchPane, flushLibraryNow }
+globalThis.__app = {
+  S, importPaths, openBook, showShelf, setSettings, doSearch, addBookmark, switchPane, flushLibraryNow,
+  // 多标签测试用
+  activateTab, closeTab, closeOtherTabs, closeAllTabs, cycleTab, updateTabbar,
+}

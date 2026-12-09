@@ -85,6 +85,14 @@
     </button>
   </header>
 
+  <!-- ================= 标签栏（每本打开的书一个标签） ================= -->
+  <div id="tabbar" class="hidden">
+    <div id="tabs"></div>
+    <button id="tab-add" class="tb-icon" title="打开另一本书（回到书架）">
+      <svg class="i"><use href="#i-plus"/></svg>
+    </button>
+  </div>
+
   <!-- ================= 书架 ================= -->
   <section id="shelf">
     <div class="shelf-head">
@@ -149,7 +157,6 @@
     </aside>
 
     <main id="stage">
-      <div id="view-host"></div>
       <div class="page-turn left" id="turn-left"></div>
       <div class="page-turn right" id="turn-right"></div>
       <div id="loading" class="hidden">
