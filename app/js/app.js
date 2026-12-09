@@ -105,8 +105,10 @@ async function init () {
   if (about) about.textContent = `静读 v${S.info.version} · 本地离线 · 书籍与进度保存在 ${S.info.dataDir}`
 
   // 恢复上次开着的标签（不再只恢复最后看的那一本）
+  // 注意：只要存过标签快照，就以快照为准 —— 用户把标签全关了，重开就该停在书架
+  const hasSnapshot = Array.isArray(S.settings.openTabs)
   const restored = S.settings.restoreTabs !== false && restoreSession()
-  if (!restored && S.settings.autoResume) {
+  if (!restored && !hasSnapshot && S.settings.autoResume) {
     const last = S.books.find(b => b.id === S.settings.lastBookId)
     if (last && last.progress?.at) {
       setTimeout(() => openBook(last, { silent: true }).catch(() => {}), 220)

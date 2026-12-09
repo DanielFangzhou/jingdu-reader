@@ -544,6 +544,23 @@ async function runAutotest () {
   }
 
 
+  // 会话恢复测试 第 3 段：上一次把所有标签都关了，重启后应当停在书架而不是自动开书
+  if (process.argv.includes('--session3')) {
+    await sleep(4500)
+    console.log('[s3] 全关后重启', await js(`JSON.stringify({
+      tabs: __app.S.tabs.length,
+      openTabs: (__app.S.settings.openTabs || []).length,
+      shelfVisible: !document.querySelector('#shelf').classList.contains('hidden'),
+      barHidden: document.querySelector('#tabbar').classList.contains('hidden'),
+      title: document.querySelector('#book-title').textContent,
+      hosts: document.querySelectorAll('.tab-view').length,
+    })`))
+    await shot('s05-empty-boot')
+    app.quit()
+    return
+  }
+
+  // 自动隐藏回归测试：空闲隐藏 / 唤出后再隐藏 / 持续活动不隐藏 / 停下后隐藏
   if (process.argv.includes('--idletest')) {
     const SEC = Number(process.env.IDLE_SEC || 5)
     const idle = () => js(`JSON.stringify(__app.S.__idle)`)
